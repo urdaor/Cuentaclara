@@ -29,7 +29,7 @@ import type {
   ExpenseInput,
   PaymentMethod,
 } from '../domain/types.ts';
-import { extractReceiptFromFile } from '../services/receiptApi.ts';
+import { checkApiHealth, extractReceiptFromFile } from '../services/receiptApi.ts';
 import {
   ReceiptScannerPreview,
   type FilePreviewData,
@@ -126,6 +126,7 @@ export function ExpenseModal({
     }
 
     scanSessionRef.current += 1;
+    void Promise.resolve(checkApiHealth()).catch(() => {});
     revokeActiveObjectUrl();
     setFilePreview(null);
     setPreviewExpanded(false);

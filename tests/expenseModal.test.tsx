@@ -10,6 +10,11 @@ import { extractReceiptFromFile } from '../src/services/receiptApi.ts';
 
 vi.mock('../src/services/receiptApi.ts', () => ({
   extractReceiptFromFile: vi.fn(),
+  checkApiHealth: vi.fn().mockResolvedValue({
+    ok: true,
+    geminiConfigured: true,
+    model: 'gemini-3.5-flash-lite',
+  }),
 }));
 
 const mockedExtractReceiptFromFile = vi.mocked(extractReceiptFromFile);

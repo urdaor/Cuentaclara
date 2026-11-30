@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   normalizeExtractedReceipt,
   RECEIPT_RESPONSE_SCHEMA,
@@ -29,19 +29,32 @@ Analiza la imagen o PDF adjunto y extrae con precisión los campos fiscales en S
 12. confidenceNotes: advertencia breve si algún campo estaba borroso o faltante; "" si todo es claro.`;
 
 const FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
-  'gemini-3.6-flash',
-  'gemini-4-hydrogen',
 ];
 
-function isTransientError(err: unknown): boolean {
+const ATTEMPT_TIMEOUT_MS = 25_000;
+
+function getFastThinkingLevel(model: string): ThinkingLevel {
+  if (model.includes('flash-lite') || model.includes('3.6-flash')) {
+    return ThinkingLevel.MINIMAL;
+  }
+  return ThinkingLevel.LOW;
+}
+
+function isRetryableModelError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return (
     message.includes('503') ||
     message.includes('UNAVAILABLE') ||
     message.includes('429') ||
-    message.includes('RESOURCE_EXHAUSTED')
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('404') ||
+    message.includes('NOT_FOUND') ||
+    message.includes('TIMEOUT') ||
+    message.includes('504')
   );
 }
 
@@ -49,11 +62,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('TIMEOUT: El modelo tardó demasiado en responder.')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export class GeminiReceiptExtractor implements ReceiptExtractor {
   private readonly ai: GoogleGenAI;
   private readonly model: string;
 
-  constructor(apiKey: string, model = process.env.GEMINI_MODEL || 'gemini-3.8-flash') {
+  constructor(apiKey: string, model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite') {
     this.ai = new GoogleGenAI({ apiKey });
     this.model = model;
   }
@@ -73,28 +100,34 @@ export class GeminiReceiptExtractor implements ReceiptExtractor {
     for (let i = 0; i < candidates.length; i++) {
       const candidateModel = candidates[i];
       try {
-        const response = await this.ai.models.generateContent({
-          model: candidateModel,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: EXTRACTION_PROMPT },
-                {
-                  inlineData: {
-                    mimeType: params.mimeType,
-                    data: params.buffer.toString('base64'),
+        const response = await withTimeout(
+          this.ai.models.generateContent({
+            model: candidateModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { text: EXTRACTION_PROMPT },
+                  {
+                    inlineData: {
+                      mimeType: params.mimeType,
+                      data: params.buffer.toString('base64'),
+                    },
                   },
-                },
-              ],
+                ],
+              },
+            ],
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: RECEIPT_RESPONSE_SCHEMA,
+              temperature: 0.1,
+              thinkingConfig: {
+                thinkingLevel: getFastThinkingLevel(candidateModel),
+              },
             },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: RECEIPT_RESPONSE_SCHEMA,
-            temperature: 0.1,
-          },
-        });
+          }),
+          ATTEMPT_TIMEOUT_MS,
+        );
 
         const rawText = response.text?.trim();
         if (!rawText) {
@@ -105,10 +138,10 @@ export class GeminiReceiptExtractor implements ReceiptExtractor {
         return normalizeExtractedReceipt(parsed, params.fallbackDate);
       } catch (err) {
         lastError = err;
-        if (!isTransientError(err) || i === candidates.length - 1) {
+        if (!isRetryableModelError(err) || i === candidates.length - 1) {
           throw err;
         }
-        await sleep(800 * (i + 1));
+        await sleep(300);
       }
     }
 
