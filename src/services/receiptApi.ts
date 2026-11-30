@@ -8,6 +8,7 @@ const ALLOWED_TYPES = new Set([
 ]);
 
 const MAX_BYTES = 10 * 1024 * 1024;
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
 
 export async function extractReceiptFromFile(file: File): Promise<ExtractedReceipt> {
   if (!ALLOWED_TYPES.has(file.type)) {
@@ -22,7 +23,7 @@ export async function extractReceiptFromFile(file: File): Promise<ExtractedRecei
   const formData = new FormData();
   formData.append('file', file);
 
-  const response = await fetch('/api/receipts/extract', {
+  const response = await fetch(`${API_BASE_URL}/api/receipts/extract`, {
     method: 'POST',
     body: formData,
   });
@@ -48,7 +49,7 @@ export async function checkApiHealth(): Promise<{
   model: string;
 }> {
   try {
-    const response = await fetch('/api/health');
+    const response = await fetch(`${API_BASE_URL}/api/health`);
     if (!response.ok) {
       return { ok: false, geminiConfigured: false, model: 'gemini-4-hydrogen' };
     }

@@ -28,11 +28,32 @@ Analiza la imagen o PDF adjunto y extrae con precisión los campos fiscales en S
 11. description: resumen corto (máx. 80 caracteres) del concepto de compra.
 12. confidenceNotes: advertencia breve si algún campo estaba borroso o faltante; "" si todo es claro.`;
 
+const FALLBACK_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-4-hydrogen',
+];
+
+function isTransientError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return (
+    message.includes('503') ||
+    message.includes('UNAVAILABLE') ||
+    message.includes('429') ||
+    message.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class GeminiReceiptExtractor implements ReceiptExtractor {
   private readonly ai: GoogleGenAI;
   private readonly model: string;
 
-  constructor(apiKey: string, model = process.env.GEMINI_MODEL || 'gemini-4-hydrogen') {
+  constructor(apiKey: string, model = process.env.GEMINI_MODEL || 'gemini-3.8-flash') {
     this.ai = new GoogleGenAI({ apiKey });
     this.model = model;
   }
@@ -42,35 +63,55 @@ export class GeminiReceiptExtractor implements ReceiptExtractor {
     mimeType: string;
     fallbackDate: string;
   }): Promise<NormalizedReceiptData> {
-    const response = await this.ai.models.generateContent({
-      model: this.model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: EXTRACTION_PROMPT },
+    const candidates = [
+      this.model,
+      ...FALLBACK_MODELS.filter((m) => m !== this.model),
+    ];
+
+    let lastError: unknown;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const candidateModel = candidates[i];
+      try {
+        const response = await this.ai.models.generateContent({
+          model: candidateModel,
+          contents: [
             {
-              inlineData: {
-                mimeType: params.mimeType,
-                data: params.buffer.toString('base64'),
-              },
+              role: 'user',
+              parts: [
+                { text: EXTRACTION_PROMPT },
+                {
+                  inlineData: {
+                    mimeType: params.mimeType,
+                    data: params.buffer.toString('base64'),
+                  },
+                },
+              ],
             },
           ],
-        },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: RECEIPT_RESPONSE_SCHEMA,
-        temperature: 0.1,
-      },
-    });
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: RECEIPT_RESPONSE_SCHEMA,
+            temperature: 0.1,
+          },
+        });
 
-    const rawText = response.text?.trim();
-    if (!rawText) {
-      throw new Error('El modelo no devolvió contenido estructurado legible.');
+        const rawText = response.text?.trim();
+        if (!rawText) {
+          throw new Error('El modelo no devolvió contenido estructurado legible.');
+        }
+
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        return normalizeExtractedReceipt(parsed, params.fallbackDate);
+      } catch (err) {
+        lastError = err;
+        if (!isTransientError(err) || i === candidates.length - 1) {
+          throw err;
+        }
+        await sleep(800 * (i + 1));
+      }
     }
 
-    const parsed = JSON.parse(rawText) as Record<string, unknown>;
-    return normalizeExtractedReceipt(parsed, params.fallbackDate);
+    throw lastError;
   }
 }
