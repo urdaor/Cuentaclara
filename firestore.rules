@@ -1,0 +1,57 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isValidExpense() {
+      let data = request.resource.data;
+      return data.userId == request.auth.uid
+        && data.date is string
+        && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.documentType in ['boleta', 'factura', 'recibo', 'ticket', 'sin_comprobante']
+        && data.paymentMethod in ['yape_plin', 'efectivo', 'debito', 'credito', 'transferencia']
+        && data.total is number && data.total > 0
+        && data.subtotal is number && data.subtotal >= 0
+        && data.igv is number && data.igv >= 0
+        && data.categoryId is string && data.categoryId.size() > 0
+        && (!('ruc' in data) || data.ruc == '' || data.ruc.matches('^(10|20)\\d{9}$'));
+    }
+
+    function isValidCategory() {
+      let data = request.resource.data;
+      return data.userId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 60;
+    }
+
+    function isValidBudget() {
+      let data = request.resource.data;
+      return data.userId == request.auth.uid
+        && data.month is string
+        && data.month.matches('^\\d{4}-\\d{2}$')
+        && (data.totalBudget == null || (data.totalBudget is number && data.totalBudget >= 0));
+    }
+
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+
+      match /expenses/{expenseId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidExpense();
+      }
+
+      match /categories/{categoryId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidCategory();
+      }
+
+      match /budgets/{budgetId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidBudget();
+      }
+    }
+  }
+}
