@@ -16,7 +16,7 @@ describe('receipt extraction backend API', () => {
     expect(res.body).toEqual({
       ok: true,
       geminiConfigured: false,
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-3.5-flash-lite',
     });
   });
 
@@ -101,5 +101,63 @@ describe('receipt extraction backend API', () => {
       igvIncluded: true,
       suggestedCategory: 'Supermercado',
     });
+  });
+
+  it('creates an async receipt job and returns extracted data when polled', async () => {
+    let resolveExtraction!: (value: ReturnType<typeof normalizeExtractedReceipt>) => void;
+    const mockExtractor = {
+      extract() {
+        return new Promise<ReturnType<typeof normalizeExtractedReceipt>>((resolve) => {
+          resolveExtraction = resolve;
+        });
+      },
+    };
+
+    const app = createApp({ extractor: mockExtractor, geminiConfigured: true });
+    const createRes = await request(app)
+      .post('/api/receipts/jobs')
+      .attach('file', VALID_PNG_BUFFER, {
+        filename: 'boleta.png',
+        contentType: 'image/png',
+      });
+
+    expect(createRes.status).toBe(202);
+    expect(createRes.body.status).toBe('pending');
+    expect(typeof createRes.body.jobId).toBe('string');
+
+    const pendingRes = await request(app).get(`/api/receipts/jobs/${createRes.body.jobId}`);
+    expect(pendingRes.status).toBe(200);
+    expect(pendingRes.body.status).toBe('pending');
+
+    resolveExtraction(
+      normalizeExtractedReceipt(
+        {
+          documentType: 'boleta',
+          merchantName: 'Bodega Don Pepe',
+          total: 59,
+          igvIncluded: true,
+        },
+        '2026-12-03',
+      ),
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    const doneRes = await request(app).get(`/api/receipts/jobs/${createRes.body.jobId}`);
+    expect(doneRes.status).toBe(200);
+    expect(doneRes.body.status).toBe('done');
+    expect(doneRes.body.data).toMatchObject({
+      documentType: 'boleta',
+      merchantName: 'Bodega Don Pepe',
+      subtotal: 50,
+      igv: 9,
+      total: 59,
+    });
+  });
+
+  it('returns 404 when polling an unknown receipt job', async () => {
+    const app = createApp({ geminiConfigured: false });
+    const res = await request(app).get('/api/receipts/jobs/non-existent-id');
+    expect(res.status).toBe(404);
   });
 });

@@ -10,6 +10,8 @@ import { extractReceiptFromFile } from '../src/services/receiptApi.ts';
 
 vi.mock('../src/services/receiptApi.ts', () => ({
   extractReceiptFromFile: vi.fn(),
+  getPendingReceiptJob: vi.fn().mockReturnValue(null),
+  pollReceiptJob: vi.fn(),
   checkApiHealth: vi.fn().mockResolvedValue({
     ok: true,
     geminiConfigured: true,

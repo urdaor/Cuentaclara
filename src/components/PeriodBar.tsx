@@ -9,11 +9,11 @@ interface PeriodBarProps {
 }
 
 const GRANULARITY_OPTIONS: { value: PeriodGranularity; label: string }[] = [
-  { value: 'daily', label: 'Diario' },
-  { value: 'weekly', label: 'Semanal' },
-  { value: 'monthly', label: 'Mensual' },
-  { value: 'yearly', label: 'Anual' },
-  { value: 'custom', label: 'Personalizado' },
+  { value: 'daily', label: 'Hoy / Día' },
+  { value: 'weekly', label: 'Semana' },
+  { value: 'monthly', label: 'Mes' },
+  { value: 'yearly', label: 'Año' },
+  { value: 'custom', label: 'Fechas' },
 ];
 
 export function PeriodBar({ filters, range, onChangeFilters }: PeriodBarProps) {
@@ -21,11 +21,11 @@ export function PeriodBar({ filters, range, onChangeFilters }: PeriodBarProps) {
   const isCustom = filters.granularity === 'custom';
 
   return (
-    <div className="bg-white border border-[#E2E8F0] rounded-lg px-3.5 py-2.5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+    <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
       <div
         role="tablist"
         aria-label="Periodo de análisis"
-        className="inline-flex flex-wrap items-center gap-1 bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-1"
+        className="inline-flex flex-wrap items-center gap-1.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg p-1"
       >
         {GRANULARITY_OPTIONS.map((opt) => {
           const active = filters.granularity === opt.value;
@@ -41,10 +41,10 @@ export function PeriodBar({ filters, range, onChangeFilters }: PeriodBarProps) {
                   granularity: opt.value,
                 }))
               }
-              className={`cc-transition px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+              className={`cc-transition min-h-[40px] px-3.5 py-2 rounded-md text-sm font-semibold cursor-pointer ${
                 active
                   ? 'bg-[#0F766E] text-white'
-                  : 'text-[#64748B] hover:text-[#0F172A] hover:bg-white'
+                  : 'text-[#475569] hover:text-[#0F172A] hover:bg-white'
               }`}
             >
               {opt.label}
@@ -55,7 +55,7 @@ export function PeriodBar({ filters, range, onChangeFilters }: PeriodBarProps) {
 
       <div className="flex flex-wrap items-center gap-2 justify-between xl:justify-end">
         {!isCustom ? (
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <button
               type="button"
               aria-label="Periodo anterior"
@@ -65,13 +65,13 @@ export function PeriodBar({ filters, range, onChangeFilters }: PeriodBarProps) {
                   referenceDate: shiftPeriodReference(prev.granularity, prev.referenceDate, -1),
                 }))
               }
-              className="cc-transition p-1.5 rounded border border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
+              className="cc-transition min-h-[42px] min-w-[42px] flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
             >
-              <ChevronLeft className="w-4 h-4" />
+              <ChevronLeft className="w-5 h-5" />
             </button>
 
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-medium text-[#0F172A] min-w-[168px] justify-center">
-              <Calendar className="w-3.5 h-3.5 text-[#0F766E]" />
+            <div className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[42px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-sm font-semibold text-[#0F172A] min-w-[176px] justify-center">
+              <Calendar className="w-4 h-4 text-[#0F766E]" />
               <span>{range.label}</span>
             </div>
 
@@ -84,9 +84,9 @@ export function PeriodBar({ filters, range, onChangeFilters }: PeriodBarProps) {
                   referenceDate: shiftPeriodReference(prev.granularity, prev.referenceDate, 1),
                 }))
               }
-              className="cc-transition p-1.5 rounded border border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
+              className="cc-transition min-h-[42px] min-w-[42px] flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
             >
-              <ChevronRight className="w-4 h-4" />
+              <ChevronRight className="w-5 h-5" />
             </button>
 
             {filters.referenceDate !== today && (

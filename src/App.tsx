@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
+  ArrowDownRight,
+  ArrowUpRight,
   Cloud,
   FileText,
   FolderKanban,
+  HelpCircle,
   LayoutDashboard,
   ListOrdered,
   LogOut,
@@ -12,8 +15,9 @@ import {
   ScanLine,
   Sparkles,
 } from 'lucide-react';
+import { BudgetThermometer } from './components/BudgetThermometer.tsx';
 import { CategoriesView } from './components/CategoriesView.tsx';
-import { CategoryBreakdown } from './components/CategoryBreakdown.tsx';
+import { CategoryDonutChart } from './components/CategoryDonutChart.tsx';
 import { ConfirmDeleteModal } from './components/ConfirmDeleteModal.tsx';
 import { ExpenseDetailModal } from './components/ExpenseDetailModal.tsx';
 import { ExpenseModal } from './components/ExpenseModal.tsx';
@@ -22,6 +26,15 @@ import { PeriodBar } from './components/PeriodBar.tsx';
 import { ReceiptsIgvView } from './components/ReceiptsIgvView.tsx';
 import { TrendChart } from './components/TrendChart.tsx';
 import { WelcomeScreen } from './components/WelcomeScreen.tsx';
+import {
+  QuickStartGuide,
+  hasCompletedOnboarding,
+} from './features/onboarding/QuickStartGuide.tsx';
+import {
+  computeBudgetThermometer,
+  computeDonutBreakdown,
+  computeMonthComparison,
+} from './domain/analytics.ts';
 import {
   computePeriodKPIs,
   getTodayIso,
@@ -52,33 +65,33 @@ import {
 } from './services/repository.ts';
 
 const NAV_ITEMS: { id: AppSection; label: string; shortLabel: string; icon: typeof LayoutDashboard }[] = [
-  { id: 'resumen', label: 'Resumen', shortLabel: 'Resumen', icon: LayoutDashboard },
-  { id: 'movimientos', label: 'Movimientos', shortLabel: 'Gastos', icon: ListOrdered },
+  { id: 'resumen', label: 'Inicio', shortLabel: 'Inicio', icon: LayoutDashboard },
+  { id: 'movimientos', label: 'Mis Gastos', shortLabel: 'Gastos', icon: ListOrdered },
   {
     id: 'categorias',
-    label: 'Categorías y Presupuesto',
-    shortLabel: 'Metas',
+    label: 'Mis Límites',
+    shortLabel: 'Límites',
     icon: FolderKanban,
   },
-  { id: 'comprobantes', label: 'Comprobantes e IGV', shortLabel: 'IGV', icon: Receipt },
+  { id: 'comprobantes', label: 'Boletas', shortLabel: 'Boletas', icon: Receipt },
 ];
 
 const SECTION_HEADERS: Record<AppSection, { title: string; subtitle: string }> = {
   resumen: {
-    title: 'Resumen financiero',
-    subtitle: 'Panorama de gastos, IGV y evolución por periodo',
+    title: 'Inicio',
+    subtitle: 'Mira cuánto gastaste y cuánto te queda de forma sencilla',
   },
   movimientos: {
-    title: 'Movimientos',
-    subtitle: 'Búsqueda, filtros cruzados y exportación contable',
+    title: 'Mis Gastos',
+    subtitle: 'Todos tus gastos ordenados por fecha y fáciles de buscar',
   },
   categorias: {
-    title: 'Categorías y Presupuesto',
-    subtitle: 'Metas mensuales del hogar y clasificación personalizada',
+    title: 'Mis Límites',
+    subtitle: 'Pon un tope mensual para cuidar tu bolsillo',
   },
   comprobantes: {
-    title: 'Comprobantes e IGV',
-    subtitle: 'Libro de boletas, facturas, recibos y crédito fiscal',
+    title: 'Boletas y Facturas',
+    subtitle: 'Tus comprobantes guardados y resumen para contabilidad',
   },
 };
 
@@ -119,6 +132,7 @@ export function App() {
   const [deletingExpense, setDeletingExpense] = useState<Expense | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [exportingExcel, setExportingExcel] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(() => !hasCompletedOnboarding());
   const [toast, setToast] = useState<{ text: string; tone: 'success' | 'error' } | null>(
     null,
   );
@@ -214,20 +228,64 @@ export function App() {
     return () => unsub();
   }, [repository, activeUserId]);
 
+  const signInAttemptRef = useRef(0);
+
+  // If the user closes the Google popup manually, Firebase can take several
+  // seconds (or hang under COOP) before rejecting. Reset signingIn shortly
+  // after focus returns to the main window so the button doesn't stay stuck.
+  useEffect(() => {
+    if (!signingIn) return;
+    let resetTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleResetOnReturn = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (resetTimer) clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => {
+        setSigningIn(false);
+      }, 800);
+    };
+
+    window.addEventListener('focus', scheduleResetOnReturn);
+    document.addEventListener('visibilitychange', scheduleResetOnReturn);
+    return () => {
+      if (resetTimer) clearTimeout(resetTimer);
+      window.removeEventListener('focus', scheduleResetOnReturn);
+      document.removeEventListener('visibilitychange', scheduleResetOnReturn);
+    };
+  }, [signingIn]);
+
   const handleGoogleSignIn = async () => {
     if (!firebase) return;
+    const attemptId = ++signInAttemptRef.current;
     setAuthError(null);
     setSigningIn(true);
     try {
       await signInWithPopup(firebase.auth, firebase.googleProvider);
     } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'No se pudo completar el inicio de sesión con Google.',
-      );
+      if (signInAttemptRef.current !== attemptId) return;
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError(null);
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'Tu navegador bloqueó la ventana de Google. Permite las ventanas emergentes e intenta de nuevo.',
+        );
+      } else {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo completar el inicio de sesión con Google.',
+        );
+      }
     } finally {
-      setSigningIn(false);
+      if (signInAttemptRef.current === attemptId) {
+        setSigningIn(false);
+      }
     }
   };
 
@@ -294,6 +352,22 @@ export function App() {
   );
   const activeMonthlyBudget =
     budgets.find((b) => b.month === activeMonthKey)?.totalBudget ?? null;
+  const monthlySpentTotal = useMemo(
+    () => monthlyExpensesForBudget.reduce((sum, e) => sum + e.total, 0),
+    [monthlyExpensesForBudget],
+  );
+  const budgetThermometer = useMemo(
+    () => computeBudgetThermometer(monthlySpentTotal, activeMonthlyBudget),
+    [monthlySpentTotal, activeMonthlyBudget],
+  );
+  const monthComparison = useMemo(
+    () => computeMonthComparison(expenses, activeMonthKey),
+    [expenses, activeMonthKey],
+  );
+  const donutSlices = useMemo(
+    () => computeDonutBreakdown(kpis.byCategory, 5),
+    [kpis.byCategory],
+  );
   const hasActiveSubFilters =
     filters.search.trim() !== '' ||
     filters.categoryId !== 'all' ||
@@ -492,11 +566,19 @@ export function App() {
               )}
               <button
                 type="button"
-                onClick={() => handleOpenNewModal('manual')}
-                className="cc-transition inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] hover:bg-[#0D5E58] px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
+                onClick={() => setGuideOpen(true)}
+                className="cc-transition inline-flex items-center gap-1.5 rounded-xl border border-[#E2E8F0] bg-white hover:border-[#0F766E] min-h-[44px] px-3 py-2 text-sm font-semibold text-[#0F172A] cursor-pointer"
               >
-                <Plus className="w-4 h-4" />
-                <span>Registrar gasto</span>
+                <HelpCircle className="w-4 h-4 text-[#0F766E]" />
+                <span className="hidden sm:inline">¿Cómo usar?</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenNewModal('manual')}
+                className="cc-transition inline-flex items-center gap-2 rounded-xl bg-[#0F766E] hover:bg-[#0D5E58] min-h-[44px] px-4 py-2 text-sm font-semibold text-white cursor-pointer"
+              >
+                <Plus className="w-5 h-5" />
+                <span>Anotar gasto</span>
               </button>
             </div>
           </div>
@@ -596,47 +678,95 @@ export function App() {
               <>
                 {activeSection === 'resumen' && (
                   <div className="space-y-5">
-                    {/* KPI Cards */}
+                    {/* Hero de 2 acciones gigantes y claras */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenNewModal('scan')}
+                        className="cc-transition min-h-[60px] flex items-center justify-center gap-3 rounded-xl bg-[#0F766E] hover:bg-[#0D5E58] px-5 py-3.5 text-base font-bold text-white shadow-sm cursor-pointer"
+                      >
+                        <ScanLine className="w-6 h-6 shrink-0" />
+                        <span>Tomar foto a boleta</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleOpenNewModal('manual')}
+                        className="cc-transition min-h-[60px] flex items-center justify-center gap-3 rounded-xl border-2 border-[#0F766E] bg-white hover:bg-[#0F766E]/5 px-5 py-3.5 text-base font-bold text-[#0F766E] cursor-pointer"
+                      >
+                        <Plus className="w-6 h-6 shrink-0" />
+                        <span>Anotar gasto rápido</span>
+                      </button>
+                    </div>
+
+                    {/* Semáforo de presupuesto mensual */}
+                    <BudgetThermometer
+                      data={budgetThermometer}
+                      monthLabel={activeMonthKey}
+                      onConfigureBudget={() => setActiveSection('categorias')}
+                    />
+
+                    {/* KPI Cards en lenguaje cotidiano */}
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
-                      <div className="bg-white border border-[#E2E8F0] rounded-lg p-4">
-                        <div className="text-xs text-[#64748B]">Total gastado</div>
-                        <div className="font-mono-num text-lg sm:text-2xl font-semibold text-[#0F172A] mt-1 whitespace-nowrap">
+                      <div className="bg-white border border-[#E2E8F0] rounded-xl p-4">
+                        <div className="text-sm font-medium text-[#64748B]">¿Cuánto gastaste?</div>
+                        <div className="font-mono-num text-xl sm:text-2xl font-bold text-[#0F172A] mt-1 whitespace-nowrap">
                           {formatPEN(kpis.totalSpent)}
                         </div>
-                        <div className="text-[11px] text-[#64748B] mt-1">
-                          {activeMonthlyBudget && filters.granularity === 'monthly'
-                            ? `Meta: ${formatPEN(activeMonthlyBudget)}`
-                            : range.label}
-                        </div>
+                        <div className="text-xs text-[#64748B] mt-1">{range.label}</div>
                       </div>
 
-                      <div className="bg-white border border-[#E2E8F0] rounded-lg p-4">
-                        <div className="text-xs text-[#64748B]">Comprobantes</div>
-                        <div className="font-mono-num text-lg sm:text-2xl font-semibold text-[#0F172A] mt-1 whitespace-nowrap">
+                      <div className="bg-white border border-[#E2E8F0] rounded-xl p-4">
+                        <div className="text-sm font-medium text-[#64748B]">Gastos anotados</div>
+                        <div className="font-mono-num text-xl sm:text-2xl font-bold text-[#0F172A] mt-1 whitespace-nowrap">
                           {kpis.receiptCount}
                         </div>
-                        <div className="text-[11px] text-[#64748B] mt-1">
-                          {kpis.formalDocumentCount} con respaldo formal
+                        <div className="text-xs text-[#64748B] mt-1">
+                          {kpis.receiptCount === 1 ? 'compra registrada' : 'compras registradas'}
                         </div>
                       </div>
 
-                      <div className="bg-white border border-[#E2E8F0] rounded-lg p-4">
-                        <div className="text-xs text-[#64748B]">IGV acumulado</div>
-                        <div className="font-mono-num text-lg sm:text-2xl font-semibold text-[#0F766E] mt-1 whitespace-nowrap">
-                          {formatPEN(kpis.totalIgv)}
-                        </div>
-                        <div className="text-[11px] text-[#64748B] mt-1">
-                          Base: {formatPEN(kpis.totalSubtotal)}
-                        </div>
-                      </div>
-
-                      <div className="bg-white border border-[#E2E8F0] rounded-lg p-4">
-                        <div className="text-xs text-[#64748B]">Promedio diario</div>
-                        <div className="font-mono-num text-lg sm:text-2xl font-semibold text-[#0F172A] mt-1 whitespace-nowrap">
+                      <div className="bg-white border border-[#E2E8F0] rounded-xl p-4">
+                        <div className="text-sm font-medium text-[#64748B]">Gasto por día</div>
+                        <div className="font-mono-num text-xl sm:text-2xl font-bold text-[#0F172A] mt-1 whitespace-nowrap">
                           {formatPEN(kpis.dailyAverage)}
                         </div>
-                        <div className="text-[11px] text-[#64748B] mt-1">
-                          En {range.days} {range.days === 1 ? 'día' : 'días'}
+                        <div className="text-xs text-[#64748B] mt-1">
+                          Promedio en {range.days} {range.days === 1 ? 'día' : 'días'}
+                        </div>
+                      </div>
+
+                      <div className="bg-white border border-[#E2E8F0] rounded-xl p-4">
+                        <div className="text-sm font-medium text-[#64748B]">Vs. mes pasado</div>
+                        <div
+                          className={`font-mono-num text-xl sm:text-2xl font-bold mt-1 whitespace-nowrap inline-flex items-center gap-1 ${
+                            monthComparison.trend === 'down'
+                              ? 'text-[#16A34A]'
+                              : monthComparison.trend === 'up'
+                                ? 'text-[#DC2626]'
+                                : 'text-[#0F172A]'
+                          }`}
+                        >
+                          {monthComparison.trend === 'down' && (
+                            <ArrowDownRight className="w-5 h-5 shrink-0" />
+                          )}
+                          {monthComparison.trend === 'up' && (
+                            <ArrowUpRight className="w-5 h-5 shrink-0" />
+                          )}
+                          <span>
+                            {monthComparison.deltaPct !== null
+                              ? `${monthComparison.deltaPct > 0 ? '+' : ''}${monthComparison.deltaPct}%`
+                              : formatPEN(monthComparison.currentTotal)}
+                          </span>
+                        </div>
+                        <div className="text-xs text-[#64748B] mt-1">
+                          {monthComparison.previousTotal > 0
+                            ? monthComparison.trend === 'down'
+                              ? `Ahorraste ${formatPEN(Math.abs(monthComparison.deltaAmount))}`
+                              : monthComparison.trend === 'up'
+                                ? `Subió ${formatPEN(monthComparison.deltaAmount)}`
+                                : 'Igual que el mes pasado'
+                            : 'Sin datos del mes anterior'}
                         </div>
                       </div>
                     </div>
@@ -646,17 +776,18 @@ export function App() {
                       <div className="lg:col-span-7">
                         <TrendChart
                           buckets={trendBuckets}
-                          title="Evolución de gastos"
+                          title="¿Cómo fueron tus gastos?"
                           subtitle={
                             filters.granularity === 'daily'
-                              ? 'Comparativo de los últimos 7 días'
-                              : `Distribución temporal · ${range.label}`
+                              ? 'Últimos 7 días'
+                              : `Por fecha · ${range.label}`
                           }
                         />
                       </div>
                       <div className="lg:col-span-5">
-                        <CategoryBreakdown
-                          items={kpis.byCategory}
+                        <CategoryDonutChart
+                          slices={donutSlices}
+                          totalSpent={kpis.totalSpent}
                           onSelectCategory={(catId) => {
                             setFilters((prev) => ({ ...prev, categoryId: catId }));
                             setActiveSection('movimientos');
@@ -764,10 +895,10 @@ export function App() {
         </main>
       </div>
 
-      {/* Compact Mobile Bottom Navigation (56px height <= 15% viewport) */}
+      {/* Accessible Mobile Bottom Navigation */}
       <nav
         aria-label="Navegación móvil"
-        className="lg:hidden fixed bottom-0 inset-x-0 h-14 bg-white border-t border-[#E2E8F0] grid grid-cols-4 z-30"
+        className="lg:hidden fixed bottom-0 inset-x-0 h-16 bg-white border-t border-[#E2E8F0] grid grid-cols-4 z-30"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -777,11 +908,11 @@ export function App() {
               key={item.id}
               type="button"
               onClick={() => setActiveSection(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
-                active ? 'text-[#0F766E] font-semibold' : 'text-[#64748B]'
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium cursor-pointer ${
+                active ? 'text-[#0F766E] font-bold bg-[#0F766E]/5' : 'text-[#475569]'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <Icon className="w-5 h-5" />
               <span>{item.shortLabel}</span>
             </button>
           );
@@ -818,6 +949,11 @@ export function App() {
         deleting={isDeleting}
         onCancel={() => setDeletingExpense(null)}
         onConfirm={() => void handleConfirmDelete()}
+      />
+
+      <QuickStartGuide
+        open={guideOpen}
+        onClose={() => setGuideOpen(false)}
       />
 
       {/* Brief Confirmation Toast */}

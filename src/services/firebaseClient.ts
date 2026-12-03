@@ -8,6 +8,9 @@ import {
 import {
   connectFirestoreEmulator,
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
 
@@ -57,7 +60,15 @@ export function getFirebaseServices(): {
 
     appInstance = getApps()[0] ?? initializeApp(effectiveConfig);
     authInstance = getAuth(appInstance);
-    dbInstance = getFirestore(appInstance);
+    try {
+      dbInstance = initializeFirestore(appInstance, {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      });
+    } catch {
+      dbInstance = getFirestore(appInstance);
+    }
 
     if (useEmulators && !emulatorsConnected) {
       connectAuthEmulator(authInstance, 'http://127.0.0.1:9099', {

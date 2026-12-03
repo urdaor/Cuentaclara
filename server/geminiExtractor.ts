@@ -32,10 +32,9 @@ const FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-3.6-flash',
   'gemini-3.8-flash',
-  'gemini-3.7-flash',
 ];
 
-const ATTEMPT_TIMEOUT_MS = 25_000;
+const ATTEMPT_TIMEOUT_MS = 12_000;
 
 function getFastThinkingLevel(model: string): ThinkingLevel {
   if (model.includes('flash-lite') || model.includes('3.6-flash')) {

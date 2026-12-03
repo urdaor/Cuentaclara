@@ -27,9 +27,15 @@ import type {
   DocumentType,
   Expense,
   ExpenseInput,
+  ExtractedReceipt,
   PaymentMethod,
 } from '../domain/types.ts';
-import { checkApiHealth, extractReceiptFromFile } from '../services/receiptApi.ts';
+import {
+  checkApiHealth,
+  extractReceiptFromFile,
+  getPendingReceiptJob,
+  pollReceiptJob,
+} from '../services/receiptApi.ts';
 import {
   ReceiptScannerPreview,
   type FilePreviewData,
@@ -97,6 +103,7 @@ export function ExpenseModal({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [errors, setErrors] = useState<ValidationErrors>({});
+  const [showReceiptDetails, setShowReceiptDetails] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scanSessionRef = useRef(0);
@@ -110,6 +117,36 @@ export function ExpenseModal({
     }
     objectUrlRef.current = null;
   }, []);
+
+  const applyExtractedReceipt = useCallback(
+    (extracted: ExtractedReceipt) => {
+      setDocumentType(extracted.documentType);
+      setDate(extracted.date || getTodayIso());
+      if (extracted.merchantName) setMerchantName(extracted.merchantName);
+      if (extracted.ruc) setRuc(extracted.ruc);
+      if (extracted.seriesNumber) setSeriesNumber(extracted.seriesNumber);
+      if (extracted.description) setDescription(extracted.description);
+      if (extracted.total > 0) {
+        setTotalStr(extracted.total.toFixed(2));
+        setIgvIncluded(extracted.igvIncluded);
+        setIgvStr(extracted.igv.toFixed(2));
+        // Keep exact scanned IGV if receipt mixed taxed and exempt lines
+        const autoCalc = calculateTaxFromTotal(extracted.total, extracted.igvIncluded);
+        setManualIgvEdit(Math.abs(autoCalc.igv - extracted.igv) > 0.02);
+      }
+      if (extracted.suggestedCategory) {
+        setCategoryId(matchCategoryId(extracted.suggestedCategory, categories));
+      }
+      setDetectedFieldsBanner(true);
+      setShowReceiptDetails(true);
+      setScanInfo(
+        extracted.confidenceNotes ||
+          'Datos extraídos correctamente. Verifica los campos antes de guardar.',
+      );
+      setScanStatus('success');
+    },
+    [categories],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -152,22 +189,70 @@ export function ExpenseModal({
       setIgvIncluded(editingExpense.igvIncluded);
       setManualIgvEdit(false);
       setNotes(editingExpense.notes);
-    } else {
-      setDate(getTodayIso());
-      setDocumentType('boleta');
-      setSeriesNumber('');
-      setRuc('');
-      setMerchantName('');
-      setDescription('');
-      setCategoryId(defaultCategoryId);
-      setPaymentMethod('yape_plin');
-      setTotalStr('');
-      setIgvStr('0.00');
-      setIgvIncluded(true);
-      setManualIgvEdit(false);
-      setNotes('');
+      setShowReceiptDetails(true);
+      return;
     }
-  }, [open, editingExpense, defaultCategoryId, revokeActiveObjectUrl]);
+
+    setDate(getTodayIso());
+    setDocumentType('boleta');
+    setSeriesNumber('');
+    setRuc('');
+    setMerchantName('');
+    setDescription('');
+    setCategoryId(defaultCategoryId);
+    setPaymentMethod('yape_plin');
+    setTotalStr('');
+    setIgvStr('0.00');
+    setIgvIncluded(true);
+    setManualIgvEdit(false);
+    setNotes('');
+    setShowReceiptDetails(false);
+
+    const pendingJob =
+      initialMode === 'scan' && geminiConfigured && typeof getPendingReceiptJob === 'function'
+        ? getPendingReceiptJob()
+        : null;
+    if (!pendingJob || typeof pollReceiptJob !== 'function') return;
+
+    const sessionId = scanSessionRef.current;
+    const controller = new AbortController();
+    setFilePreview({
+      name: pendingJob.fileName,
+      size: pendingJob.fileSize,
+      mimeType: pendingJob.mimeType,
+      isImage: pendingJob.mimeType.startsWith('image/'),
+      objectUrl: null,
+    });
+    setScanStatus('scanning');
+    setScanInfo('Recuperando escaneo en curso...');
+
+    void pollReceiptJob(pendingJob.jobId, controller.signal)
+      .then((extracted) => {
+        if (scanSessionRef.current !== sessionId) return;
+        applyExtractedReceipt(extracted);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || scanSessionRef.current !== sessionId) return;
+        setScanError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo recuperar el escaneo. Intenta subir el archivo nuevamente.',
+        );
+        setScanStatus('error');
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    open,
+    editingExpense,
+    initialMode,
+    geminiConfigured,
+    defaultCategoryId,
+    revokeActiveObjectUrl,
+    applyExtractedReceipt,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -247,30 +332,7 @@ export function ExpenseModal({
     try {
       const extracted = await extractReceiptFromFile(file);
       if (scanSessionRef.current !== sessionId) return;
-
-      setDocumentType(extracted.documentType);
-      setDate(extracted.date || getTodayIso());
-      if (extracted.merchantName) setMerchantName(extracted.merchantName);
-      if (extracted.ruc) setRuc(extracted.ruc);
-      if (extracted.seriesNumber) setSeriesNumber(extracted.seriesNumber);
-      if (extracted.description) setDescription(extracted.description);
-      if (extracted.total > 0) {
-        setTotalStr(extracted.total.toFixed(2));
-        setIgvIncluded(extracted.igvIncluded);
-        setIgvStr(extracted.igv.toFixed(2));
-        // Keep exact scanned IGV if receipt mixed taxed and exempt lines
-        const autoCalc = calculateTaxFromTotal(extracted.total, extracted.igvIncluded);
-        setManualIgvEdit(Math.abs(autoCalc.igv - extracted.igv) > 0.02);
-      }
-      if (extracted.suggestedCategory) {
-        setCategoryId(matchCategoryId(extracted.suggestedCategory, categories));
-      }
-      setDetectedFieldsBanner(true);
-      setScanInfo(
-        extracted.confidenceNotes ||
-          'Datos extraídos correctamente. Verifica los campos antes de guardar.',
-      );
-      setScanStatus('success');
+      applyExtractedReceipt(extracted);
     } catch (err) {
       if (scanSessionRef.current !== sessionId) return;
       setScanError(
@@ -419,103 +481,14 @@ export function ExpenseModal({
           )}
 
           {/* Row 1: Tipo, Fecha, Serie-Número */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            <div className="min-w-0">
-              <label htmlFor="exp-doc-type" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Tipo de comprobante
-              </label>
-              <select
-                id="exp-doc-type"
-                value={documentType}
-                onChange={(e) => handleDocumentTypeChange(e.target.value as DocumentType)}
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-              >
-                {DOCUMENT_TYPE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+          {/* Paso 1: ¿Cuánto gastaste? y ¿En qué / dónde? */}
+          <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3.5">
+            <div className="text-xs font-bold uppercase tracking-wider text-[#0F766E]">
+              Paso 1 · ¿Cuánto gastaste?
             </div>
-
-            <div className="min-w-0">
-              <label htmlFor="exp-date" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Fecha de emisión
-              </label>
-              <input
-                id="exp-date"
-                type="date"
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className="font-mono-num w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-              />
-              {errors.date && <p className="mt-1 text-[11px] text-[#DC2626]">{errors.date}</p>}
-            </div>
-
-            <div className="min-w-0">
-              <label htmlFor="exp-series" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Serie y Número
-              </label>
-              <input
-                id="exp-series"
-                type="text"
-                value={seriesNumber}
-                onChange={(e) => setSeriesNumber(e.target.value)}
-                placeholder="Ej. B001-0004521"
-                className="font-mono-num w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] uppercase focus:outline-none focus:border-[#0F766E]"
-              />
-            </div>
-          </div>
-
-          {/* Row 2: Comercio + RUC */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
-            <div className="sm:col-span-7 min-w-0">
-              <label htmlFor="exp-merchant" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Comercio o proveedor
-              </label>
-              <input
-                id="exp-merchant"
-                type="text"
-                value={merchantName}
-                onChange={(e) => setMerchantName(e.target.value)}
-                placeholder="Ej. Plaza Vea, Mercado Central, Luz del Sur"
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-              />
-              {errors.merchantName && (
-                <p className="mt-1 text-[11px] text-[#DC2626]">{errors.merchantName}</p>
-              )}
-            </div>
-
-            <div className="sm:col-span-5 min-w-0">
-              <label htmlFor="exp-ruc" className="block text-xs font-medium text-[#0F172A] mb-1">
-                RUC del emisor (opcional)
-              </label>
-              <input
-                id="exp-ruc"
-                type="text"
-                inputMode="numeric"
-                maxLength={11}
-                value={ruc}
-                onChange={(e) => setRuc(e.target.value.replace(/\D/g, ''))}
-                placeholder="11 dígitos (10 o 20)"
-                className="font-mono-num w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-              />
-              {(errors.ruc || (!rucCheck.valid && ruc.length > 0)) && (
-                <p className="mt-1 text-[11px] text-[#DC2626]">
-                  {errors.ruc ?? rucCheck.error}
-                </p>
-              )}
-              {rucCheck.valid && rucCheck.normalized.length === 11 && (
-                <p className="mt-1 text-[11px] text-[#16A34A]">Comprobante con RUC válido</p>
-              )}
-            </div>
-          </div>
-
-          {/* Row 3: Importe e IGV */}
-          <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 items-end">
-              <div>
-                <label htmlFor="exp-total" className="block text-xs font-medium text-[#0F172A] mb-1">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+              <div className="sm:col-span-5 min-w-0">
+                <label htmlFor="exp-total" className="block text-sm font-semibold text-[#0F172A] mb-1.5">
                   Monto Total (S/)
                 </label>
                 <input
@@ -526,75 +499,60 @@ export function ExpenseModal({
                   value={totalStr}
                   onChange={(e) => handleTotalChange(e.target.value)}
                   placeholder="0.00"
-                  className="font-mono-num w-full h-9 rounded-md border border-[#E2E8F0] bg-white px-3 text-sm font-semibold text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                  className="font-mono-num w-full h-12 rounded-xl border-2 border-[#E2E8F0] bg-white px-3.5 text-xl font-bold text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
                 />
                 {errors.total && (
-                  <p className="mt-1 text-[11px] text-[#DC2626]">{errors.total}</p>
+                  <p className="mt-1 text-xs text-[#DC2626]">{errors.total}</p>
                 )}
               </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label htmlFor="exp-igv" className="text-xs font-medium text-[#0F172A]">IGV (S/)</label>
-                  <button
-                    type="button"
-                    onClick={() => setManualIgvEdit((v) => !v)}
-                    className="text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
-                  >
-                    {manualIgvEdit ? 'Auto 18%' : 'Editar manual'}
-                  </button>
-                </div>
-                {manualIgvEdit ? (
-                  <input
-                    id="exp-igv"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={igvStr}
-                    onChange={(e) => setIgvStr(e.target.value)}
-                    className="font-mono-num w-full h-9 rounded-md border border-[#0F766E] bg-white px-3 text-xs text-[#0F172A] focus:outline-none"
-                  />
-                ) : (
-                  <div className="font-mono-num h-9 flex items-center rounded-md border border-[#E2E8F0] bg-white px-3 text-xs text-[#0F172A]">
-                    {formatPEN(taxBreakdown.igv)}
-                  </div>
+              <div className="sm:col-span-7 min-w-0">
+                <label htmlFor="exp-merchant" className="block text-sm font-semibold text-[#0F172A] mb-1.5">
+                  Comercio o proveedor
+                </label>
+                <input
+                  id="exp-merchant"
+                  type="text"
+                  value={merchantName}
+                  onChange={(e) => setMerchantName(e.target.value)}
+                  placeholder="Ej. Mercado, Bodega, Farmacia..."
+                  className="w-full h-12 rounded-xl border border-[#E2E8F0] bg-white px-3.5 text-sm text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                />
+                {errors.merchantName && (
+                  <p className="mt-1 text-xs text-[#DC2626]">{errors.merchantName}</p>
                 )}
-              </div>
-
-              <div>
-                <div className="text-xs font-medium text-[#0F172A] mb-1">Base / Subtotal</div>
-                <div className="font-mono-num h-9 flex items-center rounded-md border border-[#E2E8F0] bg-white px-3 text-xs text-[#64748B]">
-                  {formatPEN(taxBreakdown.subtotal)}
-                </div>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <label className="inline-flex items-center gap-2 text-xs text-[#0F172A] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={!igvIncluded && !manualIgvEdit}
-                  onChange={(e) => handleToggleIgvIncluded(!e.target.checked)}
-                  className="rounded border-[#E2E8F0] text-[#0F766E] focus:ring-[#0F766E]"
-                />
-                <span>Exonerado / Sin IGV (0%)</span>
+            <div className="min-w-0">
+              <label htmlFor="exp-description" className="block text-sm font-semibold text-[#0F172A] mb-1.5">
+                Concepto / descripción
               </label>
-
-              {errors.igv && <p className="text-[11px] text-[#DC2626]">{errors.igv}</p>}
+              <input
+                id="exp-description"
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Ej. Frutas y verduras, pasaje, pastillas..."
+                className="w-full h-11 rounded-xl border border-[#E2E8F0] bg-white px-3.5 text-sm text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+              />
             </div>
           </div>
 
-          {/* Row 4: Categoría + Medio de pago */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div className="min-w-0">
-              <label htmlFor="exp-category" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Categoría de gasto
-              </label>
+          {/* Paso 2: ¿En qué categoría? */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[#0F172A]">
+                <span className="text-xs font-bold uppercase tracking-wider text-[#0F766E] mr-2">
+                  Paso 2 ·
+                </span>
+                <label htmlFor="exp-category">Categoría de gasto</label>
+              </div>
               <select
                 id="exp-category"
                 value={categoryId}
                 onChange={(e) => setCategoryId(e.target.value)}
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                className="rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
               >
                 {categories.map((cat) => (
                   <option key={cat.id} value={cat.id}>
@@ -602,20 +560,45 @@ export function ExpenseModal({
                   </option>
                 ))}
               </select>
-              {errors.categoryId && (
-                <p className="mt-1 text-[11px] text-[#DC2626]">{errors.categoryId}</p>
-              )}
             </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {categories.map((cat) => {
+                const selected = categoryId === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setCategoryId(cat.id)}
+                    className={`cc-transition min-h-[44px] px-3 py-2 rounded-xl border text-sm font-semibold text-left truncate cursor-pointer ${
+                      selected
+                        ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-[#0F766E]/60'
+                    }`}
+                  >
+                    {cat.name}
+                  </button>
+                );
+              })}
+            </div>
+            {errors.categoryId && (
+              <p className="mt-1 text-xs text-[#DC2626]">{errors.categoryId}</p>
+            )}
+          </div>
 
-            <div className="min-w-0">
-              <label htmlFor="exp-payment" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Medio de pago
-              </label>
+          {/* Paso 3: ¿Cómo pagaste? */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[#0F172A]">
+                <span className="text-xs font-bold uppercase tracking-wider text-[#0F766E] mr-2">
+                  Paso 3 ·
+                </span>
+                <label htmlFor="exp-payment">Medio de pago</label>
+              </div>
               <select
                 id="exp-payment"
                 value={paymentMethod}
                 onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                className="rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
               >
                 {PAYMENT_METHOD_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -624,63 +607,207 @@ export function ExpenseModal({
                 ))}
               </select>
             </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {PAYMENT_METHOD_OPTIONS.map((opt) => {
+                const selected = paymentMethod === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setPaymentMethod(opt.value)}
+                    className={`cc-transition min-h-[44px] px-3 py-2 rounded-xl border text-sm font-semibold text-center cursor-pointer ${
+                      selected
+                        ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
+                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-[#0F766E]/50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Row 5: Descripción y notas */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div className="min-w-0">
-              <label htmlFor="exp-description" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Concepto / descripción
-              </label>
-              <input
-                id="exp-description"
-                type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Ej. Despensa semanal, pasaje, consulta"
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-              />
-            </div>
+          {/* Acordeón opcional: Detalles de boleta / factura / IGV */}
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowReceiptDetails((v) => !v)}
+              className="w-full min-h-[44px] flex items-center justify-between rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2.5 text-sm font-semibold text-[#0F172A] hover:border-[#0F766E]/50 cursor-pointer"
+            >
+              <span>Detalles de boleta, fecha o RUC (opcional)</span>
+              <span className="text-xs font-bold text-[#0F766E]">
+                {showReceiptDetails ? 'Ocultar' : 'Mostrar'}
+              </span>
+            </button>
 
-            <div className="min-w-0">
-              <label htmlFor="exp-notes" className="block text-xs font-medium text-[#0F172A] mb-1">
-                Notas adicionales (opcional)
-              </label>
-              <input
-                id="exp-notes"
-                type="text"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Detalle útil para tu control"
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-              />
+            <div className={showReceiptDetails ? 'mt-3 space-y-3.5 rounded-xl border border-[#E2E8F0] p-3.5 bg-white' : 'hidden'}>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                <div className="min-w-0">
+                  <label htmlFor="exp-doc-type" className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Tipo de comprobante
+                  </label>
+                  <select
+                    id="exp-doc-type"
+                    value={documentType}
+                    onChange={(e) => handleDocumentTypeChange(e.target.value as DocumentType)}
+                    className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                  >
+                    {DOCUMENT_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="min-w-0">
+                  <label htmlFor="exp-date" className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Fecha de emisión
+                  </label>
+                  <input
+                    id="exp-date"
+                    type="date"
+                    value={date}
+                    onChange={(e) => setDate(e.target.value)}
+                    className="font-mono-num w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                  />
+                  {errors.date && <p className="mt-1 text-[11px] text-[#DC2626]">{errors.date}</p>}
+                </div>
+
+                <div className="min-w-0">
+                  <label htmlFor="exp-series" className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Serie y Número
+                  </label>
+                  <input
+                    id="exp-series"
+                    type="text"
+                    value={seriesNumber}
+                    onChange={(e) => setSeriesNumber(e.target.value)}
+                    placeholder="Ej. B001-0004521"
+                    className="font-mono-num w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] uppercase focus:outline-none focus:border-[#0F766E]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="min-w-0">
+                  <label htmlFor="exp-ruc" className="block text-xs font-medium text-[#0F172A] mb-1">
+                    RUC del emisor (opcional)
+                  </label>
+                  <input
+                    id="exp-ruc"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={11}
+                    value={ruc}
+                    onChange={(e) => setRuc(e.target.value.replace(/\D/g, ''))}
+                    placeholder="11 dígitos (10 o 20)"
+                    className="font-mono-num w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                  />
+                  {(errors.ruc || (!rucCheck.valid && ruc.length > 0)) && (
+                    <p className="mt-1 text-[11px] text-[#DC2626]">
+                      {errors.ruc ?? rucCheck.error}
+                    </p>
+                  )}
+                  {rucCheck.valid && rucCheck.normalized.length === 11 && (
+                    <p className="mt-1 text-[11px] text-[#16A34A]">Comprobante con RUC válido</p>
+                  )}
+                </div>
+
+                <div className="min-w-0">
+                  <label htmlFor="exp-notes" className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Notas adicionales (opcional)
+                  </label>
+                  <input
+                    id="exp-notes"
+                    type="text"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Detalle útil para tu control"
+                    className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="exp-igv" className="text-xs font-medium text-[#0F172A]">IGV (S/)</label>
+                      <button
+                        type="button"
+                        onClick={() => setManualIgvEdit((v) => !v)}
+                        className="text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
+                      >
+                        {manualIgvEdit ? 'Auto 18%' : 'Editar manual'}
+                      </button>
+                    </div>
+                    {manualIgvEdit ? (
+                      <input
+                        id="exp-igv"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={igvStr}
+                        onChange={(e) => setIgvStr(e.target.value)}
+                        className="font-mono-num w-full h-9 rounded-md border border-[#0F766E] bg-white px-3 text-xs text-[#0F172A] focus:outline-none"
+                      />
+                    ) : (
+                      <div className="font-mono-num h-9 flex items-center rounded-md border border-[#E2E8F0] bg-white px-3 text-xs text-[#0F172A]">
+                        {formatPEN(taxBreakdown.igv)}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="text-xs font-medium text-[#0F172A] mb-1">Base / Subtotal</div>
+                    <div className="font-mono-num h-9 flex items-center rounded-md border border-[#E2E8F0] bg-white px-3 text-xs text-[#64748B]">
+                      {formatPEN(taxBreakdown.subtotal)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#0F172A] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!igvIncluded && !manualIgvEdit}
+                      onChange={(e) => handleToggleIgvIncluded(!e.target.checked)}
+                      className="rounded border-[#E2E8F0] text-[#0F766E] focus:ring-[#0F766E]"
+                    />
+                    <span>Exonerado / Sin IGV (0%)</span>
+                  </label>
+                  {errors.igv && <p className="text-[11px] text-[#DC2626]">{errors.igv}</p>}
+                </div>
+              </div>
             </div>
           </div>
 
           {saveError && (
             <div
               role="alert"
-              className="rounded-md border border-[#DC2626]/30 bg-[#DC2626]/5 px-3 py-2 text-xs text-[#DC2626]"
+              className="rounded-xl border border-[#DC2626]/30 bg-[#DC2626]/5 px-3.5 py-2.5 text-sm text-[#DC2626]"
             >
               {saveError}
             </div>
           )}
           </div>
 
-          <div className="px-4 sm:px-5 py-3.5 border-t border-[#E2E8F0] bg-white flex items-center justify-end gap-2.5 shrink-0">
+          <div className="px-4 sm:px-5 py-3.5 border-t border-[#E2E8F0] bg-white flex items-center justify-end gap-3 shrink-0">
             <button
               type="button"
               onClick={onClose}
-              className="cc-transition rounded-md border border-[#E2E8F0] bg-white px-4 py-2 text-xs font-semibold text-[#64748B] hover:text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
+              className="cc-transition min-h-[48px] rounded-xl border border-[#E2E8F0] bg-white px-5 py-2.5 text-sm font-semibold text-[#64748B] hover:text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
             >
               Cancelar
             </button>
             <button
               type="submit"
               disabled={saving || extracting}
-              className="cc-transition inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] hover:bg-[#0D5E58] disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+              className="cc-transition min-h-[48px] inline-flex items-center gap-2 rounded-xl bg-[#0F766E] hover:bg-[#0D5E58] disabled:opacity-60 px-6 py-2.5 text-sm font-bold text-white cursor-pointer"
             >
-              {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {saving && <Loader2 className="w-4 h-4 animate-spin" />}
               {editingExpense ? 'Guardar cambios' : 'Guardar gasto'}
             </button>
           </div>
